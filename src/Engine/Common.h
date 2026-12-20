@@ -559,7 +559,15 @@ namespace StockDory
 
     using MemoryOrder = std::memory_order;
 
+    // Android libc++ in NDK r27c does not expose this optional cache-line hint.
+    // Use a conservative cache-line alignment for Android builds.
+#if defined(__ANDROID__)
+    constexpr size_t DestructiveAlignment = 64;
+#elif defined(__cpp_lib_hardware_interference_size)
     constexpr size_t DestructiveAlignment = std::hardware_destructive_interference_size;
+#else
+    constexpr size_t DestructiveAlignment = 64;
+#endif
 
     template<typename T>
     class Atomic
