@@ -88,10 +88,12 @@ namespace StockDory
             Score CorrectedEvaluation = None;
             Score    StaticEvaluation = None;
 
-            uint8_t HalfMoveClock = 0;
+            uint8_t    HalfMoveClock = 0;
+            uint8_t DoubleExtensions = 0;
 
             PieceType PieceToMove = NAPT;
             PieceType TargetPiece = NAPT;
+            Move     ExcludedMove = { };
             Move             Move = { };
 
             BitBoard Threats = BBDefault;
@@ -797,6 +799,8 @@ namespace StockDory
 
             const bool checked = Board.Checked<Us>();
 
+            Stack[ply].DoubleExtensions = Stack[ply - 1].DoubleExtensions;
+
             // We should stop searching if we have reached the maximum depth as otherwise we may start accessing
             // memory we haven't allocated
             if (ply >= MaxDepth) [[unlikely]]
@@ -879,9 +883,9 @@ namespace StockDory
             const Move  ttMove       = ttEntry.Move                                  ;
             const Score ttSearchEval = DecompressScore(ttEntry.SearchEvaluation, ply);
 
-            if (!PV && ttHit && ttEntry.Depth >= depth) {
-                // If the entry is valid and of sufficient quality, depending on the type of the entry and the search
-                // evaluation in the entry, we can directly return the search evaluation from this entry
+            if (!PV && !Stack[ply].ExcludedMove && ttHit && ttEntry.Depth >= depth) {
+                // If we aren't excluding a move, the entry is valid, of sufficient quality depending on the type of the
+                // entry, we can directly return the search evaluation from this entry
                 //
                 // The quality is determined by:
                 // - entry depth >= current search depth
@@ -938,9 +942,9 @@ namespace StockDory
 
                 // Check Extension:
                 //
-                // If we are under check, we should search this branch deeper since we need to find a good way to evade
-                // the check
-                depth = std::min<int16_t>(depth + CheckExtension, MaxDepth - 1);
+                // If we are under check, we should search this branch deeper (if we haven't already) since we need to
+                // find a good way to evade the check
+                if (!Stack[ply].ExcludedMove) depth = std::min<int16_t>(depth + CheckExtension, MaxDepth - 1);
 
                 // Avoid Risky Pruning:
                 //
@@ -991,10 +995,11 @@ namespace StockDory
             // We use the difference between our current corrected evaluation and the previous corrected evaluation (our
             // opponent's) and see whether we have improved or not. This allows us to provide an extra bonus or malus to
             // the move we just played without having to actually do a deeper search
-            if (!Root                                      &&
-                Stack[ply - 1].Move                        &&
-                Stack[ply - 1].Move.Quiet()                &&
-                Stack[ply - 1].CorrectedEvaluation != None  ) {
+            if (!Root                                       &&
+                !Stack[ply    ].ExcludedMove                &&
+                 Stack[ply - 1].        Move                &&
+                 Stack[ply - 1].        Move.Quiet()        &&
+                 Stack[ply - 1].CorrectedEvaluation != None  ) {
                 const Score delta =
                     - Stack[ply - 1].CorrectedEvaluation
                     - Stack[ply    ].CorrectedEvaluation;
@@ -1025,14 +1030,14 @@ namespace StockDory
             // This is explained more in detail in the "Last non-checked Static Evaluation" comment above
             improving = staticEvaluation > Stack[ply - 2].StaticEvaluation;
 
-            if (!PV) {
+            if (!PV && !Stack[ply].ExcludedMove) {
                 // Risky Pruning:
                 //
                 // The techniques below are risky pruning techniques that can cause us to miss some good moves. Doing
-                // this in PV branches can be disastrous, however, in non-PV branches, this is relatively safe to do. We
-                // can afford to miss some good moves in non-PV branches, as we are not that likely going to find the
-                // best move in these branches, mainly using the results of these branches to optimize search tree
-                // exploration
+                // this in PV branches, or while excluding a move, can be disastrous, however, in other cases, this is
+                // relatively safe to do. We can afford to miss some good moves in non-PV branches, as we are not that
+                // likely to find the best move in these branches and are mainly using the results of these branches to
+                // optimize search tree exploration
 
                 // Reverse Futility Pruning (RFP):
                 //
@@ -1173,6 +1178,8 @@ namespace StockDory
             Score bestEvaluation = -Infinity;
 
             for (const auto [i, move] : moves) {
+                if (move == Stack[ply].ExcludedMove) continue;
+
                 const bool capture = move.Capture();
                 const bool quiet   = move.Quiet  ();
 
@@ -1212,6 +1219,54 @@ namespace StockDory
                             moves.SkipQuiets(i + 1);
                             continue;
                         }
+                    }
+                }
+
+                int16_t nextDepth = depth - 1;
+
+                // Singular Extensions (SE):
+                //
+                // If the transposition table move is much better than every other move, we should search it deeper. To
+                // check this, we search the other moves at a reduced depth and see if any of them gets close to its
+                // evaluation. If none of them do, the move is singular and we extend it
+                if (!Root && depth >= SEMinimumDepth && ttEntry.Depth >= depth - SETTDepthMargin && move == ttMove &&
+                    !Stack[ply].ExcludedMove && ttEntry.Type != Alpha && !IsMate(ttSearchEval)) {
+                    const Score singularBeta = ttSearchEval - depth * SEDepthFactor;
+
+                    Stack[ply].ExcludedMove = move;
+
+                    const Score evaluation = PVS<Us, false, false>(ply, nextDepth / 2, singularBeta - 1, singularBeta);
+
+                    Stack[ply].ExcludedMove = { };
+
+                    if (evaluation < singularBeta) {
+                        nextDepth++;
+
+                        // Double Extension:
+                        //
+                        // If we are not in a PV branch and the other moves aren't even close, we can extend once more.
+                        // We limit how many times this can happen in a branch, otherwise the search may never end
+                        if (!PV && evaluation < singularBeta - SEDoubleExtensionMargin &&
+                            Stack[ply].DoubleExtensions < SEDoubleExtensionLimit) {
+                            nextDepth++;
+
+                            Stack[ply].DoubleExtensions++;
+                        }
+                    } else if (singularBeta >= beta) {
+                        // Multi-Cut:
+                        //
+                        // If the move is singular, we would extend, but if the move isn't singular, then that means
+                        // that another move is good as well. If both of them are good enough to cause a beta cut-off,
+                        // it is most likely that this branch is just too good for us, and we can return immediately
+
+                        return singularBeta;
+                    } else if (ttSearchEval >= beta) {
+                        // Negative Extension:
+                        //
+                        // If the move isn't singular but its evaluation is still good enough to cause a beta cut-off,
+                        // we don't need to search it as deep, since other moves are most likely good as well
+
+                        nextDepth--;
                     }
                 }
 
@@ -1288,19 +1343,21 @@ namespace StockDory
                     // We should only research at full depth if the search was actually reduced. If it was not, or if it
                     // was extended instead, the research would either repeat the same search or be shallower than the
                     // search we just did, throwing away the deeper evaluation
-                    if (evaluation > alpha && reducedDepth < depth - 1)
-                        evaluation = -PVS<Them, false, false>(ply + 1, depth - 1, -alpha - 1, -alpha);
+                    if (evaluation > alpha && reducedDepth < nextDepth)
+                        evaluation = -PVS<Them, false, false>(ply + 1, nextDepth, -alpha - 1, -alpha);
                 } else if (!PV || i > 0) {
                     // Assume we are not in a PV branch and use a null window search
-                    evaluation = -PVS<Them, false, false>(ply + 1, depth - 1, -alpha - 1, -alpha);
+                    evaluation = -PVS<Them, false, false>(ply + 1, nextDepth, -alpha - 1, -alpha);
                 }
 
                 // If we are in a PV branch, we should search the first move, and any move that shows potential in
                 // improving our position, with a full window to get an accurate evaluation
                 if (PV && (i == 0 || (evaluation > alpha && evaluation < beta)))
-                    evaluation = -PVS<Them, true, false>(ply + 1, depth - 1, -beta, -alpha);
+                    evaluation = -PVS<Them, true, false>(ply + 1, nextDepth, -beta, -alpha);
 
                 UndoMove<true>(state, move);
+
+                Stack[ply].DoubleExtensions = Stack[ply - 1].DoubleExtensions;
 
                 if (Root && ThreadType == Main) RootNodes[move.From()][move.To()] += GetNodes() - nodesBeforeMove;
 
@@ -1385,6 +1442,9 @@ namespace StockDory
             // If we had no moves to search, it is either because we are in checkmate or stalemate
             if (moves.Count() == 0) return checked ? LossIn(ply) : Draw;
 
+            // If our only move is the one we are excluding, then there is no other move that can improve our position
+            if (Stack[ply].ExcludedMove && moves.Count() == 1) return alpha;
+
             ttEntryNew.SearchEvaluation = CompressScore(bestEvaluation, ply);
 
             if (!Stopped()) {
@@ -1414,9 +1474,10 @@ namespace StockDory
 
                 // Transposition Table Writing:
                 //
-                // As long as the search has not stopped, we should try to insert/replace the transposition table entry
-                // with the new entry as it is most likely more relevant than the old entry
-                TryReplaceTT(hash, ttEntryNew);
+                // As long as the search has not stopped and we aren't excluding a move, we should try to insert/replace
+                // the transposition table entry with the new entry as it is most likely more relevant than the old
+                // entry
+                if (!Stack[ply].ExcludedMove) TryReplaceTT(hash, ttEntryNew);
             }
 
             return bestEvaluation;
